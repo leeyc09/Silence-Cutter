@@ -169,6 +169,12 @@ final class PythonBridge {
     /// Background task that reads stdout lines.
     private var readTask: Task<Void, Never>?
 
+    /// Timestamp of the last parsed line from the Python subprocess (progress
+    /// notification or RPC response). Used to drive an idle watchdog instead
+    /// of a flat wall-clock timeout, since long-running calls like `analyze`
+    /// emit progress continuously but can legitimately run far past any fixed cap.
+    private var lastActivityAt: Date = Date()
+
     /// Path to the Python interpreter. Defaults to system `python3`.
     /// Overridden at start() to prefer .venv/bin/python if available.
     var pythonPath: String = "/usr/bin/python3"
@@ -297,17 +303,44 @@ final class PythonBridge {
         // Write request to stdin.
         try stdinHandle.write(contentsOf: lineData)
 
-        // Register continuation, then race response vs timeout.
+        // Register continuation, then race response vs an idle timeout.
         let result: AnyCodableValue = try await withCheckedThrowingContinuation { continuation in
             self.pendingRequests[requestId] = continuation
+            self.lastActivityAt = Date()
 
-            // Timeout watchdog — fires on a detached task to avoid actor reentrancy issues.
+            // Idle watchdog — fires on a detached task to avoid actor reentrancy issues.
+            // Polls rather than sleeping once for the full `timeout`, so a long-running
+            // call (e.g. `analyze` on a multi-hour video) isn't killed just for taking
+            // a long time — it's only killed if the Python side goes silent for
+            // `timeout` seconds straight, since progress notifications reset the clock.
             Task.detached { [weak self] in
-                try? await Task.sleep(for: .seconds(timeout))
-                await self?.expireRequest(id: requestId)
+                guard let self else { return }
+                while true {
+                    try? await Task.sleep(for: .seconds(5))
+                    let (lastActivity, stillPending) = await self.watchdogStatus(for: requestId)
+                    if !stillPending { return }
+                    if PythonBridge.isIdleExpired(lastActivityAt: lastActivity, timeout: timeout) {
+                        await self.expireRequest(id: requestId)
+                        return
+                    }
+                }
             }
         }
         return result
+    }
+
+    /// Snapshot of last-activity time and pending status for the watchdog loop, taken
+    /// atomically on the MainActor to avoid racing with `handleResponse`'s updates.
+    @MainActor
+    private func watchdogStatus(for id: Int) -> (lastActivityAt: Date, pending: Bool) {
+        (lastActivityAt, pendingRequests[id] != nil)
+    }
+
+    /// Pure idle-timeout predicate, extracted for unit testing without spinning up a
+    /// subprocess. Returns true once `now` is at least `timeout` seconds past
+    /// `lastActivityAt` — the condition under which the watchdog should expire a request.
+    nonisolated static func isIdleExpired(lastActivityAt: Date, now: Date = Date(), timeout: TimeInterval) -> Bool {
+        now.timeIntervalSince(lastActivityAt) >= timeout
     }
 
     /// Convenience: call a method and decode the result as a specific type.
@@ -378,6 +411,8 @@ final class PythonBridge {
     /// Route a decoded response to the appropriate handler.
     @MainActor
     private func handleResponse(_ response: RPCResponse) {
+        lastActivityAt = Date()
+
         // Progress notification (no id, method == "progress").
         if response.id == nil, response.method == "progress" {
             if case .object(let obj) = response.params {
