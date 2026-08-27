@@ -317,9 +317,9 @@ final class PythonBridge {
                 guard let self else { return }
                 while true {
                     try? await Task.sleep(for: .seconds(5))
-                    let (idle, stillPending) = await self.watchdogStatus(for: requestId)
+                    let (lastActivity, stillPending) = await self.watchdogStatus(for: requestId)
                     if !stillPending { return }
-                    if idle >= timeout {
+                    if PythonBridge.isIdleExpired(lastActivityAt: lastActivity, timeout: timeout) {
                         await self.expireRequest(id: requestId)
                         return
                     }
@@ -329,11 +329,18 @@ final class PythonBridge {
         return result
     }
 
-    /// Snapshot of idle time and pending status for the watchdog loop, taken atomically
-    /// on the MainActor to avoid racing with `handleResponse`'s activity/removal updates.
+    /// Snapshot of last-activity time and pending status for the watchdog loop, taken
+    /// atomically on the MainActor to avoid racing with `handleResponse`'s updates.
     @MainActor
-    private func watchdogStatus(for id: Int) -> (idle: TimeInterval, pending: Bool) {
-        (Date().timeIntervalSince(lastActivityAt), pendingRequests[id] != nil)
+    private func watchdogStatus(for id: Int) -> (lastActivityAt: Date, pending: Bool) {
+        (lastActivityAt, pendingRequests[id] != nil)
+    }
+
+    /// Pure idle-timeout predicate, extracted for unit testing without spinning up a
+    /// subprocess. Returns true once `now` is at least `timeout` seconds past
+    /// `lastActivityAt` — the condition under which the watchdog should expire a request.
+    nonisolated static func isIdleExpired(lastActivityAt: Date, now: Date = Date(), timeout: TimeInterval) -> Bool {
+        now.timeIntervalSince(lastActivityAt) >= timeout
     }
 
     /// Convenience: call a method and decode the result as a specific type.

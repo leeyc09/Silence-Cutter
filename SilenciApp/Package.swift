@@ -13,6 +13,11 @@ let package = Package(
             name: "SilenciApp",
             path: "Sources",
             exclude: ["Resources"]
+        ),
+        .testTarget(
+            name: "SilenciAppTests",
+            dependencies: ["SilenciApp"],
+            path: "Tests/SilenciAppTests"
         )
     ]
 )
